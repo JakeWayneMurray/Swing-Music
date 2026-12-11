@@ -15,6 +15,10 @@ Panel {
   property bool checking: true
   property bool busy: false
   property bool playBusy: false
+  property var queuedPlayback: null
+  property var activeLookup: null
+  property var queuedLookup: null
+  readonly property bool lookupBusy: searchDebounce.running || !!activeLookup || !!queuedLookup
   property bool playerActive: false
   property bool playerPaused: false
   property string playerTitle: ""
@@ -46,7 +50,7 @@ Panel {
   function open() {
     root.controller.show()
     if (configured) {
-      if (results.length === 0 && searchField.text.trim().length < 2) Qt.callLater(function() { root.runBrowse() })
+      if (results.length === 0 && searchField.text.trim().length < 2) Qt.callLater(function() { root.runSearch() })
       Qt.callLater(function() { searchField.forceActiveFocus() })
     }
   }
@@ -98,6 +102,11 @@ Panel {
   function signOut() {
     if (signoutBusy) return
     signoutBusy = true
+    queuedLookup = null
+    queuedPlayback = null
+    playbackDebounce.stop()
+    searchDebounce.stop()
+    if (activeLookup) libraryProc.running = false
     signoutProc.command = [root.helperPath, "signout"]
     signoutProc.running = true
   }
@@ -127,33 +136,66 @@ Panel {
     configureProc.running = true
   }
 
-  function runSearch() {
+  function currentLookup() {
     var query = searchField.text.trim()
-    if (!configured) {
-      results = []
-      busy = false
-      return
-    }
-    if (query.length < 2) {
-      runBrowse()
-      return
-    }
-    if (selectedCategory === "favorite") {
-      runBrowse()
-      return
-    }
-    busy = true
-    errorMessage = ""
-    searchProc.command = [root.helperPath, "search", query, root.selectedCategory]
-    searchProc.running = true
+    var category = selectedCategory
+    var action = category !== "favorite" && query.length >= 2 ? "search" : "browse"
+    return { action: action, query: action === "search" ? query : "", category: category }
   }
 
-  function runBrowse() {
-    if (!configured || busy || (selectedCategory !== "favorite" && searchField.text.trim().length >= 2)) return
-    busy = true
+  function sameLookup(first, second) {
+    return !!first && !!second && first.action === second.action &&
+      first.query === second.query && first.category === second.category
+  }
+
+  function runSearch() {
+    searchDebounce.stop()
+    if (!configured || signoutBusy) return
+    var request = currentLookup()
+    if (!queuedLookup && sameLookup(activeLookup, request)) return
+    queuedLookup = request
     errorMessage = ""
-    browseProc.command = [root.helperPath, "browse", root.selectedCategory]
-    browseProc.running = true
+    if (activeLookup) {
+      // A lookup has no playback side effects, so it can be superseded.
+      libraryProc.running = false
+    } else {
+      startLookup()
+    }
+  }
+
+  function startLookup() {
+    if (activeLookup || libraryProc.running || !queuedLookup) return
+    var request = queuedLookup
+    queuedLookup = null
+    if (!configured || signoutBusy) return
+    activeLookup = request
+    libraryProc.command = request.action === "search"
+      ? [helperPath, "search", request.query, request.category]
+      : [helperPath, "browse", request.category]
+    libraryProc.running = true
+  }
+
+  function finishLookup(output) {
+    var finished = activeLookup
+    activeLookup = null
+    if (queuedLookup) {
+      Qt.callLater(startLookup)
+      return
+    }
+    if (!configured || signoutBusy || searchDebounce.running || !sameLookup(finished, currentLookup())) return
+    var fallback = finished.action === "search" ? "Search failed." : "Could not load your library."
+    var data = parseOutput(output, fallback)
+    results = data.ok ? (data.results || []) : []
+    selectedIndex = 0
+    errorMessage = data.ok ? "" : String(data.error || fallback)
+  }
+
+  function scheduleSearch() {
+    if (!configured || signoutBusy) return
+    results = []
+    selectedIndex = 0
+    if (queuedLookup) queuedLookup = null
+    searchDebounce.restart()
   }
 
   function chooseCategory(category) {
@@ -161,12 +203,8 @@ Panel {
     selectedCategory = category
     selectedIndex = 0
     results = []
-    if (category === "favorite") {
-      searchDebounce.stop()
-      searchField.text = ""
-      runBrowse()
-    } else if (searchField.text.trim().length >= 2) searchDebounce.restart()
-    else runBrowse()
+    if (category === "favorite") searchField.text = ""
+    runSearch()
   }
 
   function selectBy(delta) {
@@ -188,14 +226,44 @@ Panel {
   }
 
   function playResult(index) {
-    if (index < 0 || index >= results.length) return
-    if (playBusy) return
+    if (index < 0 || index >= results.length || signoutBusy) return
+    queuedPlayback = results[index]
+    if (!playBusy) playbackDebounce.restart()
+  }
+
+  function startPlayback() {
+    if (playBusy || playProc.running || !queuedPlayback || !configured || signoutBusy) return
+    var item = queuedPlayback
+    queuedPlayback = null
     playBusy = true
     errorMessage = ""
     playProc.stdinEnabled = true
-    playProc.payload = JSON.stringify(results[index])
-    playProc.command = [root.helperPath, "play"]
+    playProc.payload = JSON.stringify(item)
+    playProc.command = [helperPath, "play"]
     playProc.running = true
+  }
+
+  function finishPlayback(output) {
+    if (signoutBusy || !configured) {
+      playBusy = false
+      return
+    }
+    if (queuedPlayback) {
+      // Playback replaces shared mpv state. Finish that write before
+      // starting the most recent selection, and skip intermediate clicks.
+      Qt.callLater(function() {
+        playBusy = false
+        startPlayback()
+      })
+      return
+    }
+    playBusy = false
+    var data = parseOutput(output, "Could not start playback.")
+    if (!data.ok) {
+      errorMessage = String(data.error || "Could not start playback.")
+      return
+    }
+    refreshPlayerStatus()
   }
 
   function openResultPage(index) {
@@ -221,6 +289,12 @@ Panel {
   Component.onCompleted: {
     checkStatus()
     refreshPlayerStatus()
+  }
+
+  Timer {
+    id: playbackDebounce
+    interval: 100
+    onTriggered: root.startPlayback()
   }
 
   Timer {
@@ -273,48 +347,19 @@ Panel {
         root.serverUrl = String(data.url || "")
         root.savedUsername = String(data.username || "")
         root.errorMessage = ""
-        root.runBrowse()
+        root.runSearch()
         Qt.callLater(function() { searchField.forceActiveFocus() })
       }
     }
   }
 
   Process {
-    id: searchProc
+    id: libraryProc
     stdout: StdioCollector {
+      id: libraryOutput
       waitForEnd: true
-      onStreamFinished: {
-        var data = root.parseOutput(text, "Search returned invalid data.")
-        root.busy = false
-        if (!data.ok) {
-          root.results = []
-          root.errorMessage = String(data.error || "Search failed.")
-          return
-        }
-        root.results = data.results || []
-        root.selectedIndex = 0
-        root.errorMessage = ""
-      }
     }
-  }
-
-  Process {
-    id: browseProc
-    stdout: StdioCollector {
-      waitForEnd: true
-      onStreamFinished: {
-        var data = root.parseOutput(text, "Could not load your library.")
-        root.busy = false
-        if (!data.ok) {
-          root.results = []
-          root.errorMessage = String(data.error || "Could not load your library.")
-          return
-        }
-        root.results = data.results || []
-        root.selectedIndex = 0
-        root.errorMessage = ""
-      }
-    }
+    onExited: root.finishLookup(libraryOutput.text)
   }
 
   Process {
@@ -383,7 +428,7 @@ Panel {
         }
         root.playerFavorite = data.favorite === true
         root.errorMessage = ""
-        if (root.selectedCategory === "favorite") root.runBrowse()
+        if (root.selectedCategory === "favorite") root.runSearch()
         root.refreshPlayerStatus()
       }
     }
@@ -411,17 +456,10 @@ Panel {
       stdinEnabled = false
     }
     stdout: StdioCollector {
+      id: playOutput
       waitForEnd: true
-      onStreamFinished: {
-        var data = root.parseOutput(text, "Could not start playback.")
-        root.playBusy = false
-        if (!data.ok) {
-          root.errorMessage = String(data.error || "Could not start playback.")
-          return
-        }
-        root.refreshPlayerStatus()
-      }
     }
+    onExited: root.finishPlayback(playOutput.text)
   }
 
   Process {
@@ -586,7 +624,7 @@ Panel {
             id: searchField
             width: parent.width
             placeholderText: "Search songs, albums, artists, playlists…"
-            onTextChanged: searchDebounce.restart()
+            onTextChanged: root.scheduleSearch()
             onAccepted: {
               searchDebounce.stop()
               root.runSearch()
@@ -612,7 +650,7 @@ Panel {
           }
 
           Text {
-            visible: root.busy || root.playBusy
+            visible: root.lookupBusy || root.playBusy
             text: root.playBusy ? "Starting playback…" : (searchField.text.trim().length < 2 ? "Loading your library…" : "Searching…")
             color: Qt.darker(root.bar ? root.bar.foreground : Color.foreground, 1.35)
             font.family: root.bar ? root.bar.fontFamily : Style.font.family
@@ -669,7 +707,7 @@ Panel {
 
             Text {
               anchors.centerIn: parent
-              visible: !root.busy && root.results.length === 0 && searchField.text.trim().length >= 2 && root.errorMessage === ""
+              visible: !root.lookupBusy && root.results.length === 0 && searchField.text.trim().length >= 2 && root.errorMessage === ""
               text: "No matches"
               color: Qt.darker(root.bar ? root.bar.foreground : Color.foreground, 1.5)
               font.family: root.bar ? root.bar.fontFamily : Style.font.family
